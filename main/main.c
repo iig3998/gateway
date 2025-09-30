@@ -90,7 +90,7 @@ static void espnow_send_cb(const uint8_t *mac_addr, esp_now_send_status_t status
         xEventGroupSetBits(xEventGroupAlarm, DATA_SENT_SUCCESS);
     } else if (status == ESP_NOW_SEND_FAIL){
         ESP_LOGE(TAG_MAIN, "Message not sent correctly");
-        xEventGroupClearBits(xEventGroupAlarm, DATA_SENT_FAILED);
+        xEventGroupSetBits(xEventGroupAlarm, DATA_SENT_FAILED);
     }
 
     return;
@@ -104,47 +104,57 @@ static void espnow_recv_cb(const esp_now_recv_info_t *recv_info, const uint8_t *
         return;
     }
 
-    ESP_LOGD(TAG_MAIN, "Receive message from sensor or siren");
+    ESP_LOGI(TAG_MAIN, "Receive message from sensor or siren");
 
-    BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+    node_msg_t msg;
+    memcpy(&msg, data, sizeof(node_msg_t));
 
-    if (xQueueSendFromISR(receive_queue, data, &xHigherPriorityTaskWoken) != pdTRUE) {
+    if (xQueueSend(receive_queue, &msg, pdMS_TO_TICKS(20)) != pdTRUE) {
         ESP_LOGW(TAG_MAIN, "Warning, queue is full, discard message");
-    }
-
-    if (xHigherPriorityTaskWoken == pdTRUE) {
-        portYIELD_FROM_ISR();
     }
 
     return;
 }
 
-/* Send message by espnow protocol */
+/* Send message */
 static bool send_message(uint8_t dst_mac[], node_msg_t msg) {
 
     esp_err_t err = ESP_FAIL;
-    uint8_t num_tentative = NUMBER_ATTEMPTS;
     EventBits_t uxBits;
 
-    xEventGroupClearBits(xEventGroupAlarm, DATA_SENT_SUCCESS | DATA_SENT_FAILED);
-    do {
-        /* Send packet */
+    for (uint8_t i = 0; i < NUMBER_ATTEMPTS; i++) {
+
+        xEventGroupClearBits(xEventGroupAlarm, DATA_SENT_SUCCESS | DATA_SENT_FAILED);
+
         err = esp_now_send(dst_mac, (uint8_t *)&msg, sizeof(msg));
         if (err != ESP_OK) {
-            ESP_LOGE(TAG_MAIN, "Error send: %s", esp_err_to_name(err));
-            num_tentative = 0;
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
         }
-        /* Wait until the data is sent */
-        uxBits = xEventGroupWaitBits(xEventGroupAlarm, DATA_SENT_SUCCESS | DATA_SENT_FAILED, pdTRUE, pdFALSE, portMAX_DELAY);
-        num_tentative--;
-        vTaskDelay(pdMS_TO_TICKS(RETRASMISSION_TIME_MS));
+
+        /* Waits callback function result */
+        uxBits = xEventGroupWaitBits(
+            xEventGroupAlarm,
+            DATA_SENT_SUCCESS | DATA_SENT_FAILED,
+            pdTRUE,
+            pdFALSE,
+            pdMS_TO_TICKS(RETRASMISSION_TIME_MS)
+        );
+
+        /* Success */
+        if (uxBits & DATA_SENT_SUCCESS) {
+            return true;
+        }
+
+        /* Failed */
+        if (uxBits & DATA_SENT_FAILED) {
+            ESP_LOGW(TAG_MAIN, "Send failed, retrying... (%u/%u)", i + 1, NUMBER_ATTEMPTS);
+        } else {
+            ESP_LOGW(TAG_MAIN, "Timeout waiting for send result, retrying... (%u/%u)", i + 1, NUMBER_ATTEMPTS);
+        }
     }
-    while((uxBits & DATA_SENT_FAILED) && num_tentative > 0);
 
-    if(!num_tentative)
-        return false;
-
-    return true;
+    return false;
 }
 
 /* Print hours */
@@ -174,12 +184,11 @@ static void print_msg(node_msg_t node_msg) {
 
     switch(node_msg.header.cmd) {
         case ADD:
-            for(uint8_t i = 0; i < 8; i++) {
+            for(uint8_t i = 0; i < 2; i++) {
                 ESP_LOGI(TAG_MAIN, "Payload [%u]: %u", i, node_msg.payload[i]);
             }
         break;
         case UPDATE:
-        case SYNC:
             ESP_LOGI(TAG_MAIN, "State: %u", node_msg.payload[0]);
             ESP_LOGI(TAG_MAIN, "Battery low detect: %u", node_msg.payload[1]);
         break;
@@ -199,8 +208,9 @@ void receive_task(void *arg) {
 
     while(1) {
         memset(&node_msg, 0, sizeof(node_msg_t));
-        if(xQueueReceive(receive_queue, &node_msg, portMAX_DELAY) == pdTRUE) {
 
+        if(xQueueReceive(receive_queue, &node_msg, portMAX_DELAY) == pdTRUE) {
+            print_msg(node_msg);
             if(calc_crc16_msg((uint8_t *)&node_msg, sizeof(node_msg) - sizeof(uint16_t)) != node_msg.crc) {
                 ESP_LOGW(TAG_MAIN_RECEIVE, "Warning, crc16 not correct discard message");
                 continue;
@@ -226,14 +236,15 @@ void receive_task(void *arg) {
                             ESP_LOGI(TAG_MAIN_RECEIVE, "Peer node added correctly");
                             /* Adds sensor to list */
                             add_node_to_list(node_msg);
-
                             /* Send response to node */
                             time_t t;
                             t = time(NULL);
-                            node_msg = build_node_msg(ADD, ID_GATEWAY, GATEWAY, (esp_random() % 256), mac_wifi, "gateway", &t);
-                            if(xQueueSend(send_queue, &node_msg, pdMS_TO_TICKS(50)) != pdTRUE) {
-                                ESP_LOGW(TAG_MAIN_RECEIVE, "Error, queue full discard message");
-                            }
+                            node_msg_t response = build_node_msg(node_msg.header.cmd, ID_GATEWAY, GATEWAY, node_msg.header.id_msg, mac_wifi, "gateway", NULL);
+                            ESP_LOGI(TAG_MAIN, "Send mac: %02X:%02X:%02X:%02X:%02X:%02X", node_msg.header.mac[0], node_msg.header.mac[1], node_msg.header.mac[2], node_msg.header.mac[3], node_msg.header.mac[4], node_msg.header.mac[5]);
+                            send_message(node_msg.header.mac, response);
+                            //if(xQueueSend(send_queue, &node_msg, pdMS_TO_TICKS(50)) != pdTRUE) {
+                            //    ESP_LOGW(TAG_MAIN_RECEIVE, "Error, queue full discard message");
+                            //}
                         }
                     } else {
                         ESP_LOGW(TAG_MAIN_RECEIVE, "Warning, node device id %u already exist. Skip", node_msg.header.id_node);
@@ -241,9 +252,6 @@ void receive_task(void *arg) {
                 break;
                 case DEL:
                     ESP_LOGD(TAG_MAIN_RECEIVE, "Receive delete message");
-                break;
-                case SYNC:
-                    ESP_LOGD(TAG_MAIN_RECEIVE, "Receive sync message response");
                 break;
                 case UPDATE:
                     ESP_LOGD(TAG_MAIN_RECEIVE, "Receive update message response");
@@ -322,6 +330,7 @@ void send_task(void *arg) {
 
     while(1) {
 
+        memset(&node_msg, 0, sizeof(node_msg));
         if(xQueueReceive(send_queue, &node_msg, pdMS_TO_TICKS(50)) != pdTRUE) {
             continue;
         }
@@ -435,17 +444,18 @@ void app_main(void) {
     }
 
     /* Start send task */
-    if(xTaskCreatePinnedToCore(send_task, "send_task", 1024 * 3, NULL, 0, NULL, 1) != pdPASS) {
+    if(xTaskCreatePinnedToCore(send_task, "send_task", 1024 * 2, NULL, 0, NULL, 1) != pdPASS) {
         ESP_LOGD(TAG_MAIN, "Error, send task not started");
         return;
     }
 
     /* Start receive task */
-    if(xTaskCreatePinnedToCore(receive_task, "receive_task", 1024 * 2, NULL, 0, NULL, 0) != pdPASS) {
+    if(xTaskCreatePinnedToCore(receive_task, "receive_task", 1024 * 4, NULL, 0, NULL, 0) != pdPASS) {
         ESP_LOGD(TAG_MAIN, "Error, receive task not started");
         return;
     }
 
+    #if 0
     /* Configure timer for run function every 4 minutes */
     const esp_timer_create_args_t timer_args = {
         .callback = &sync_nodes,
@@ -455,6 +465,7 @@ void app_main(void) {
     esp_timer_handle_t periodic_timer;
     esp_timer_create(&timer_args, &periodic_timer);
     esp_timer_start_periodic(periodic_timer, 4 * 60 * 1000000); // 4 minuti in µs
+    #endif
 
     return;
 }

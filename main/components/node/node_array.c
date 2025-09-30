@@ -12,7 +12,7 @@ static node_t nl[10] = {};
 /* Return node from list */
 bool check_node_inside_list(uint8_t id) {
 
-    if(nl[id].id_node)
+    if(!(nl[id].id_node))
         return true;
 
     return false;
@@ -29,7 +29,7 @@ void add_node_to_list(node_msg_t msg) {
     time_t t;
     status_node sn;
 
-    memcpy(&nl[msg.header.id_node - 1].mac, msg.header.mac, 6);
+    memcpy(nl[msg.header.id_node - 1].mac, msg.header.mac, 6);
 
     nl[msg.header.id_node - 1].is_alive = true;
     nl[msg.header.id_node - 1].id_node = msg.header.id_node;
@@ -95,7 +95,7 @@ node_msg_t build_node_msg(cmd_type cmd, uint8_t id_node, node_type node, uint8_t
 
     node_msg_t msg;
 
-    memset(&msg, 0, sizeof(node_msg_t));
+    memset(&msg, 0, sizeof(msg));
 
     msg.header.cmd = cmd;
     msg.header.id_node = id_node;
@@ -112,15 +112,7 @@ node_msg_t build_node_msg(cmd_type cmd, uint8_t id_node, node_type node, uint8_t
     /* Set payload */
     memset(msg.payload, 0, PAYLOAD_LEN);
     if (payload) {
-        switch(cmd) {
-            case ADD:
-                memcpy(msg.payload, payload, sizeof(time_t));
-            break;
-            case UPDATE:
-            case SYNC:
-                memcpy(msg.payload, payload, sizeof(status_node));
-            break;
-        }
+        memcpy(msg.payload, payload, sizeof(status_node));
     }
 
     msg.crc = calc_crc16_msg((uint8_t *)&msg, sizeof(msg) - sizeof(msg.crc));

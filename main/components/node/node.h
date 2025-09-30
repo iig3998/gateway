@@ -11,7 +11,7 @@
 
 #define MAC_SIZE    6
 #define NAME_LEN    15
-#define PAYLOAD_LEN 8
+#define PAYLOAD_LEN 2
 
 /* Define node type */
 typedef enum __attribute__((__packed__)) {
